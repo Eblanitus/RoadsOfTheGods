@@ -1,0 +1,8 @@
+Source/obj/
+Source/bin/
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+Assemblies/*.deps.json
