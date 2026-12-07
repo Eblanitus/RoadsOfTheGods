@@ -57,6 +57,7 @@
   <Target Name="DeployToRimWorldMods" AfterTargets="Build" Condition="'$(DeployToRimWorld)' != 'false' And Exists('$(RimWorldDir)\Mods')">
     <MakeDir Directories="$(DeployModDir)\About;$(DeployModDir)\Assemblies;$(DeployModDir)\Textures" />
     <Copy SourceFiles="..\About\About.xml" DestinationFolder="$(DeployModDir)\About" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\About\Preview.png" DestinationFolder="$(DeployModDir)\About" SkipUnchangedFiles="true" Condition="Exists('..\About\Preview.png')" />
     <Copy SourceFiles="$(OutputPath)$(AssemblyName).dll" DestinationFolder="$(DeployModDir)\Assemblies" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(ModTextureFiles)" DestinationFiles="@(ModTextureFiles->'$(DeployModDir)\Textures\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" Condition="'@(ModTextureFiles)' != ''" />
     <Message Importance="High" Text="[RoadsOfTheGods] Deployed mod to $(DeployModDir)\" />
