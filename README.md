@@ -32,3 +32,6 @@ dotnet build Source/RoadsOfTheGods.csproj -c Release
 ```powershell
 dotnet build Source/RoadsOfTheGods.csproj -c Release -p:RimWorldDir="C:\Path\To\RimWorld"
 ```
+
+## Лицензия
+Распространяется под лицензией [MIT](LICENSE).
