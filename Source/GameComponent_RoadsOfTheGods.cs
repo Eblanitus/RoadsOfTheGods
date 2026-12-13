@@ -35,6 +35,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
     // Local optimistic previews while a caravan is mid-plan (before final commit/rollback)
     private readonly Dictionary<ulong, string> _localBuiltPreviewEdges = new();
     private readonly HashSet<ulong> _localBrokenPreviewEdges = new();
+    private readonly HashSet<ulong> _pendingRemovedEdges = new();
 
     private int _tickCounter;
 
@@ -290,8 +291,8 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             var seenEdges = new HashSet<ulong>();
             foreach (var seed in seeds)
             {
-                var typeCfg = _config.RoadTypes.FirstOrDefault(t => string.Equals(t.DefName, seed.RoadDefName, StringComparison.OrdinalIgnoreCase))
-                              ?? _config.RoadTypes[0];
+                var typeCfg = _config.RoadTypes.FirstOrDefault(t => string.Equals(t.DefName, seed.RoadDefName, StringComparison.OrdinalIgnoreCase));
+                if (typeCfg == null) continue;
 
                 var uniqueEdges = new List<RoadEdge>();
                 foreach (var edge in seed.Edges)
@@ -500,6 +501,10 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                 if (road.IntactCount <= 0)
                 {
                     deletedRoadIds.Add(road.Id);
+                    foreach (var edge in road.Edges)
+                    {
+                        _pendingRemovedEdges.Add(edge.Key);
+                    }
                     _roads.RemoveAt(i);
                 }
                 else
@@ -600,6 +605,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (grid == null || surface == null) return;
 
         var desiredIntact = new Dictionary<ulong, RoadDef>();
+        var managedEdges = new HashSet<ulong>();
         lock (_gate)
         {
             foreach (var r in _roads)
@@ -609,6 +615,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
                 foreach (var e in r.Edges)
                 {
+                    managedEdges.Add(e.Key);
                     if (!e.Broken && !_localBrokenPreviewEdges.Contains(e.Key))
                     {
                         desiredIntact[e.Key] = def;
@@ -618,12 +625,24 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
             foreach (var kv in _localBuiltPreviewEdges)
             {
+                managedEdges.Add(kv.Key);
                 var def = DefDatabase<RoadDef>.GetNamedSilentFail(kv.Value);
                 if (def != null)
                 {
                     desiredIntact[kv.Key] = def;
                 }
             }
+
+            foreach (var key in _localBrokenPreviewEdges)
+            {
+                managedEdges.Add(key);
+            }
+
+            foreach (var key in _pendingRemovedEdges)
+            {
+                managedEdges.Add(key);
+            }
+            _pendingRemovedEdges.Clear();
         }
 
         var changed = false;
@@ -638,6 +657,8 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             {
                 var link = st.potentialRoads[j];
                 var key = RoadEdge.PackEdge(i, link.neighbor.tileId);
+                if (!managedEdges.Contains(key)) continue;
+
                 if (!desiredIntact.TryGetValue(key, out var expectedDef) || link.road != expectedDef)
                 {
                     st.potentialRoads.RemoveAt(j);
@@ -855,10 +876,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
     public bool BuildSingleDirtCell(Caravan caravan, string roadDefName)
     {
-        if (caravan == null || !caravan.Tile.Valid) return false;
+        if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface) return false;
         if (caravan.Shuttle != null)
         {
             Messages.Message("Челнок не может строить дороги.", MessageTypeDefOf.RejectInput, false);
+            return false;
+        }
+        if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
+        {
+            Messages.Message(vfReason, MessageTypeDefOf.RejectInput, false);
             return false;
         }
         var tileId = caravan.Tile.tileId;
@@ -916,10 +942,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
     public bool DemolishSingleTileHere(Caravan caravan, RoadObject road)
     {
-        if (caravan == null || !caravan.Tile.Valid || road == null) return false;
+        if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || road == null) return false;
         if (caravan.Shuttle != null)
         {
             Messages.Message("Челнок не может сносить дороги.", MessageTypeDefOf.RejectInput, false);
+            return false;
+        }
+        if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
+        {
+            Messages.Message(vfReason, MessageTypeDefOf.RejectInput, false);
             return false;
         }
         var tileId = caravan.Tile.tileId;
@@ -930,10 +961,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
     public bool StartBuildPlan(Caravan caravan, RoadTypeConfig typeCfg, List<int> routeTiles)
     {
-        if (caravan == null || typeCfg == null || routeTiles.Count < 2) return false;
+        if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || typeCfg == null || routeTiles.Count < 2) return false;
         if (caravan.Shuttle != null)
         {
             Messages.Message("Челнок не может строить дороги.", MessageTypeDefOf.RejectInput, false);
+            return false;
+        }
+        if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
+        {
+            Messages.Message(vfReason, MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (TryGetActivePlan(caravan, out _))
@@ -984,7 +1020,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         };
 
         _activePlans.Add(plan);
-        caravan.pather.StartPath(new PlanetTile(plan.DestTile), null, repathImmediately: true, resetPauseStatus: true);
+        VehicleFrameworkCompat.StartPath(caravan, new PlanetTile(plan.DestTile, caravan.Tile.Layer));
 
         Messages.Message(
             $"Караван начал строительство {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} ({RuGrammar.Cells(edgeCount)}, замедление ×{buildSlowdown:0.##}, вес 100%).",
@@ -995,10 +1031,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
     public bool StartDemolishPlan(Caravan caravan, List<int> routeTiles, RoadObject primaryRoad)
     {
-        if (caravan == null || routeTiles.Count < 2 || primaryRoad == null) return false;
+        if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || routeTiles.Count < 2 || primaryRoad == null) return false;
         if (caravan.Shuttle != null)
         {
             Messages.Message("Челнок не может сносить дороги.", MessageTypeDefOf.RejectInput, false);
+            return false;
+        }
+        if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
+        {
+            Messages.Message(vfReason, MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (TryGetActivePlan(caravan, out _))
@@ -1027,7 +1068,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         };
 
         _activePlans.Add(plan);
-        caravan.pather.StartPath(new PlanetTile(plan.DestTile), null, repathImmediately: true, resetPauseStatus: true);
+        VehicleFrameworkCompat.StartPath(caravan, new PlanetTile(plan.DestTile, caravan.Tile.Layer));
 
         Messages.Message(
             $"Караван начал снос дороги «{primaryRoad.Name}» (замедление ×{slowdown:0.##}, цена 0 серебра).",
@@ -1039,7 +1080,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
     public void CancelPlanManual(Caravan caravan)
     {
         if (!TryGetActivePlan(caravan, out var plan) || plan == null) return;
-        caravan.pather?.StopDead();
+        VehicleFrameworkCompat.StopDead(caravan);
         FinishOrRollbackPlan(plan, caravan, reason: "отменён игроком");
     }
 
@@ -1116,7 +1157,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
                 if (abortedForSilver)
                 {
-                    caravan.pather?.StopDead();
+                    VehicleFrameworkCompat.StopDead(caravan);
                     Messages.Message("В караване закончилось серебро — строительство дороги остановлено.", MessageTypeDefOf.RejectInput, false);
                     FinishOrRollbackPlan(plan, caravan, reason: "нехватка серебра");
                     continue;
@@ -1131,9 +1172,11 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
             if (nowTick - plan.PlanStartedTick > 120)
             {
-                var destChanged = caravan.pather != null && caravan.pather.Moving && caravan.pather.Destination.Valid &&
-                                  caravan.pather.Destination.tileId != plan.DestTile;
-                var stopped = caravan.pather == null || !caravan.pather.Moving;
+                var moving = VehicleFrameworkCompat.IsMoving(caravan);
+                var destChanged = moving &&
+                                  VehicleFrameworkCompat.TryGetDestinationTileId(caravan, out var activeDestTile) &&
+                                  activeDestTile != plan.DestTile;
+                var stopped = !moving;
 
                 if (destChanged || stopped)
                 {
@@ -1207,6 +1250,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                     foreach (var e in plan.CompletedEdges)
                     {
                         _localBuiltPreviewEdges.Remove(e.Key);
+                        _pendingRemovedEdges.Add(e.Key);
                     }
                 }
                 if (caravan != null && plan.SpentSilver > 0)

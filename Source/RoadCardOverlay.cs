@@ -23,7 +23,9 @@ internal static class Patch_WorldInterface_RoadCard
         var comp = GameComponent_RoadsOfTheGods.Instance;
         if (comp == null || Find.WorldSelector == null) return;
 
-        if (Find.WorldSelector.SingleSelectedObject == null && Find.WorldSelector.SelectedTile.Valid)
+        if (Find.WorldSelector.SingleSelectedObject == null &&
+            Find.WorldSelector.SelectedTile.Valid &&
+            Find.WorldSelector.SelectedTile.Layer == Find.WorldGrid?.Surface)
         {
             comp.UpdateSelectionFromTile(Find.WorldSelector.SelectedTile.tileId);
         }

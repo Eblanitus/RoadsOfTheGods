@@ -80,7 +80,7 @@ public sealed class Dialog_BuildRoad : Window
 
     public override void DoWindowContents(Rect inRect)
     {
-        if (_caravan == null || _caravan.Destroyed || _caravan.Shuttle != null)
+        if (_caravan == null || _caravan.Destroyed || _caravan.Shuttle != null || VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(_caravan, out _))
         {
             Close();
             return;

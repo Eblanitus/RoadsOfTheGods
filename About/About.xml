@@ -16,6 +16,7 @@
   </modDependencies>
   <loadAfter>
     <li>brrainz.harmony</li>
+    <li>SmashPhil.VehicleFramework</li>
   </loadAfter>
   <description>Build and demolish world roads with your caravans, uncover ancient starter roads with generated chronicles, inspect road cards and ruins on the globe, and tune road costs and build speeds in Mod Settings.</description>
 </ModMetaData>

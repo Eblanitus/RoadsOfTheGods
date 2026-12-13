@@ -28,6 +28,7 @@ public sealed class RoadsOfTheGodsMod : Mod
         PatchTypeSafe(harmony, typeof(Patch_CaravanTicksPerMoveUtility_StandardMassOnBuild));
         PatchTypeSafe(harmony, typeof(Patch_WorldInterface_RoadCard));
         PatchTypeSafe(harmony, typeof(Patch_WorldInspectPane_TileInspectString));
+        VehicleFrameworkCompat.ApplyHarmonyPatches(harmony);
 
         Log.Message("[RoadsOfTheGods] Initialized standalone world roads mod.");
     }

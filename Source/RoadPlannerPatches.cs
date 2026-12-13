@@ -325,7 +325,10 @@ internal static class Patch_Caravan_RoadGizmos
                 action = () => comp.CancelPlanManual(__instance)
             });
         }
-        else if (__instance.Shuttle == null)
+        else if (__instance.Shuttle == null &&
+                 __instance.Tile.Valid &&
+                 __instance.Tile.Layer == Find.WorldGrid?.Surface &&
+                 !VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(__instance, out _))
         {
             list.Add(new Command_Action
             {
