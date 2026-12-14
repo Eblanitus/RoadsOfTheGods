@@ -69,11 +69,11 @@ internal static class Patch_WorldInterface_RoadCard
 
         var isAncient = string.Equals(road.Status, "ancient", StringComparison.OrdinalIgnoreCase);
         var typeCfg = comp.GetRoadTypeConfig(road.RoadDefName);
-        var typeLabel = typeCfg?.Label ?? road.RoadDefName;
+        var typeLabel = RoadLocale.RoadTypeLabel(road.RoadDefName, typeCfg?.Label);
         var demolishSlowdown = comp.ComputeDemolishSlowdown(road);
 
         var headerRect = new Rect(inner.x, inner.y, inner.width, 24f);
-        var badgeText = isAncient ? "Древняя дорога" : "Дорога игрока";
+        var badgeText = isAncient ? RoadLocale.Text("Ancient road", "Древняя дорога") : RoadLocale.Text("Player road", "Дорога игрока");
         var badgeColor = isAncient ? new Color(0.92f, 0.72f, 0.28f, 1f) : RoadUiSkin.Success;
         var badgeRect = new Rect(headerRect.x, headerRect.y + 1f, 124f, 20f);
         RoadUiSkin.DrawBox(badgeRect, new Color(badgeColor.r, badgeColor.g, badgeColor.b, 0.18f));
@@ -112,8 +112,8 @@ internal static class Patch_WorldInterface_RoadCard
 
         var statusLineRect = new Rect(inner.x, titleRect.yMax + 2f, inner.width, 18f);
         var statusText = isDamaged
-            ? $"{typeLabel}  •  {RuGrammar.BrokenOfTotalCells(broken, total)}"
-            : $"{typeLabel}  •  {RuGrammar.Cells(total)}";
+            ? $"{typeLabel}  •  {RoadLocale.BrokenOfTotalTiles(broken, total)}"
+            : $"{typeLabel}  •  {RoadLocale.Tiles(total)}";
         var statusColor = isDamaged ? new Color(0.96f, 0.68f, 0.28f, 1f) : new Color(0.90f, 0.92f, 0.96f, 0.95f);
         RoadUiSkin.DrawLabel(statusLineRect, statusText, TextAnchor.MiddleLeft, statusColor, GameFont.Tiny);
 
@@ -135,12 +135,18 @@ internal static class Patch_WorldInterface_RoadCard
         }
 
         var statsColor = new Color(0.86f, 0.89f, 0.94f, 0.95f);
+        var authorDisplay = isAncient && road.AuthorName is "Древние строители" or "Ancient builders"
+            ? RoadLocale.Text("Ancient builders", "Древние строители")
+            : road.AuthorName;
+        var dateDisplay = isAncient && road.CreatedGameDate is "Древняя эпоха" or "Ancient era"
+            ? RoadLocale.Text("Ancient era", "Древняя эпоха")
+            : road.CreatedGameDate;
         var authorText = string.IsNullOrWhiteSpace(road.FactionName)
-            ? $"Автор: {road.AuthorName}"
-            : $"Автор: {road.AuthorName} ({road.FactionName})";
-        if (!string.IsNullOrWhiteSpace(road.CreatedGameDate))
+            ? RoadLocale.Text($"Author: {authorDisplay}", $"Автор: {authorDisplay}")
+            : RoadLocale.Text($"Author: {authorDisplay} ({road.FactionName})", $"Автор: {authorDisplay} ({road.FactionName})");
+        if (!string.IsNullOrWhiteSpace(dateDisplay))
         {
-            authorText += $"  •  {road.CreatedGameDate}";
+            authorText += $"  •  {dateDisplay}";
         }
         var authorRect = new Rect(inner.x, metaY, inner.width, 18f);
         RoadUiSkin.DrawLabel(authorRect, authorText, TextAnchor.MiddleLeft, statsColor, GameFont.Tiny);
@@ -151,7 +157,9 @@ internal static class Patch_WorldInterface_RoadCard
         Widgets.ThingIcon(coinRect, ThingDefOf.Silver);
         RoadUiSkin.DrawLabel(
             new Rect(coinRect.xMax + 4f, costRowY, inner.width - 20f, 18f),
-            $"{road.OriginalCostSilver}   •   Путь ×{multStr}   •   Снос ×{demolishSlowdown:0.##}",
+            RoadLocale.Text(
+                $"{road.OriginalCostSilver}   •   Travel ×{multStr}   •   Demolish ×{demolishSlowdown:0.##}",
+                $"{road.OriginalCostSilver}   •   Путь ×{multStr}   •   Снос ×{demolishSlowdown:0.##}"),
             TextAnchor.MiddleLeft,
             statsColor,
             GameFont.Tiny);
@@ -183,8 +191,12 @@ internal static class Patch_WorldInspectPane_TileInspectString
         var total = Math.Max(1, road.TotalCount);
         var broken = Math.Max(0, total - Math.Clamp(road.IntactCount, 0, total));
         var summary = broken > 0
-            ? $"Дорога: {road.Name} ({RuGrammar.BrokenOfTotalCells(broken, total, capitalized: false)})"
-            : $"Дорога: {road.Name} ({RuGrammar.Cells(total)})";
+            ? RoadLocale.Text(
+                $"Road: {road.Name} ({RoadLocale.BrokenOfTotalTiles(broken, total, capitalized: false)})",
+                $"Дорога: {road.Name} ({RuGrammar.BrokenOfTotalCells(broken, total, capitalized: false)})")
+            : RoadLocale.Text(
+                $"Road: {road.Name} ({RoadLocale.Tiles(total)})",
+                $"Дорога: {road.Name} ({RuGrammar.Cells(total)})");
         __result = string.IsNullOrEmpty(__result) ? summary : $"{__result}\n{summary}";
     }
 }

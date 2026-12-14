@@ -125,13 +125,13 @@ internal static class VehicleFrameworkCompat
 
             if (total > 0 && airCount == total)
             {
-                reason = "Воздушная техника не может строить или сносить дороги.";
+                reason = RoadLocale.Text("Air vehicles cannot build or demolish roads.", "Воздушная техника не может строить или сносить дороги.");
                 return true;
             }
 
             if (total > 0 && seaCount == total)
             {
-                reason = "Водный транспорт не может строить или сносить дороги.";
+                reason = RoadLocale.Text("Watercraft cannot build or demolish roads.", "Водный транспорт не может строить или сносить дороги.");
                 return true;
             }
         }
@@ -141,6 +141,40 @@ internal static class VehicleFrameworkCompat
         }
 
         return false;
+    }
+
+    public static List<string> GetVehicleLabels(Caravan? caravan)
+    {
+        var result = new List<string>();
+        if (!IsVehicleCaravan(caravan) || caravan == null) return result;
+
+        try
+        {
+            var rawVehicles = _vehiclesListProp?.GetValue(caravan) ?? _vehiclesListField?.GetValue(caravan);
+            if (rawVehicles is not IEnumerable enumerable) return result;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var v in enumerable)
+            {
+                if (v == null) continue;
+                var vType = v.GetType();
+                var def = AccessTools.Property(vType, "VehicleDef")?.GetValue(v)
+                          ?? AccessTools.Field(vType, "def")?.GetValue(v);
+                if (def is Def d && !string.IsNullOrWhiteSpace(d.label))
+                {
+                    if (seen.Add(d.label))
+                    {
+                        result.Add(d.label);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning($"[RoadsOfTheGods] VF vehicle label extraction fallback: {ex.Message}");
+        }
+
+        return result;
     }
 
     private static string? GetVehicleTypeName(object vehicle)

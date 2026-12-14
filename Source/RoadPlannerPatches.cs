@@ -81,7 +81,7 @@ public static class RoadTargeterState
                 {
                     PreviewTiles.Clear();
                     PreviewValid = false;
-                    return "Выберите проходимую клетку суши";
+                    return RoadLocale.Text("Select a passable land tile", "Выберите проходимую клетку суши");
                 }
                 UpdatePreview(target.Tile);
                 return _lastTooltip;
@@ -147,7 +147,7 @@ public static class RoadTargeterState
                 {
                     PreviewTiles.Clear();
                     PreviewValid = false;
-                    return "Выберите конечную клетку дороги для сноса";
+                    return RoadLocale.Text("Select the destination tile of the road to demolish", "Выберите конечную клетку дороги для сноса");
                 }
                 UpdatePreview(target.Tile);
                 return _lastTooltip;
@@ -179,19 +179,23 @@ public static class RoadTargeterState
             {
                 PreviewValid = true;
                 var slow = comp.ComputeDemolishSlowdown(singleRoad);
-                _lastTooltip = $"Снести дорогу «{singleRoad.Name}» (1 клетка)\nЦена: 0 серебра • Замедление: ×{slow:0.##}";
+                _lastTooltip = RoadLocale.Text(
+                    $"Demolish road \"{singleRoad.Name}\" (1 tile)\nCost: 0 silver • Slowdown: ×{slow:0.##}",
+                    $"Снести дорогу «{singleRoad.Name}» (1 клетка)\nЦена: 0 серебра • Замедление: ×{slow:0.##}");
                 return;
             }
 
             _lastTooltip = IsDemolish
-                ? "Выберите другую клетку вдоль дороги (или нажмите здесь, если стоите на дороге длиной в 1 клетку)"
-                : "Выберите конечную клетку маршрута";
+                ? RoadLocale.Text(
+                    "Select another tile along the road (or click here if standing on a 1-tile road)",
+                    "Выберите другую клетку вдоль дороги (или нажмите здесь, если стоите на дороге длиной в 1 клетку)")
+                : RoadLocale.Text("Select the destination tile for the route", "Выберите конечную клетку маршрута");
             return;
         }
 
         if (Find.World.Impassable(targetTile) || (Find.WorldGrid[targetTile.tileId]?.WaterCovered ?? true))
         {
-            _lastTooltip = "Клетка непроходима";
+            _lastTooltip = RoadLocale.Text("Tile is impassable", "Клетка непроходима");
             return;
         }
 
@@ -199,7 +203,7 @@ public static class RoadTargeterState
         using var worldPath = surface.Pather.FindPath(originTile, targetTile, _caravan, null);
         if (worldPath == null || !worldPath.Found || worldPath.NodesLeftCount < 2)
         {
-            _lastTooltip = "Маршрут не найден";
+            _lastTooltip = RoadLocale.Text("No route found", "Маршрут не найден");
             return;
         }
 
@@ -223,31 +227,49 @@ public static class RoadTargeterState
             var buildSlow = comp.ComputeBuildSlowdown(_buildType, estCost);
             var silver = GameComponent_RoadsOfTheGods.GetAvailableSilver(_caravan);
 
+            var typeLabel = RoadLocale.RoadTypeLabel(_buildType.DefName, _buildType.Label);
             var sb = new StringBuilder();
-            sb.AppendLine($"{_buildType.Label}: {RuGrammar.Cells(steps)} (мин. {_buildType.MinLength})");
-            sb.AppendLine($"Стоимость: ~{estCost} серебра (в караване: {silver})");
-            sb.Append($"Замедление: ×{buildSlow:0.##} (вес 100%)");
+            if (RoadLocale.IsRussian)
+            {
+                sb.AppendLine($"{typeLabel}: {RuGrammar.Cells(steps)} (мин. {_buildType.MinLength})");
+                sb.AppendLine($"Стоимость: ~{estCost} серебра (в караване: {silver})");
+                sb.Append($"Замедление: ×{buildSlow:0.##} (вес 100%)");
+            }
+            else
+            {
+                sb.AppendLine($"{typeLabel}: {RoadLocale.TilesEn(steps)} (min. {_buildType.MinLength})");
+                sb.AppendLine($"Cost: ~{estCost} silver (in caravan: {silver})");
+                sb.Append($"Slowdown: ×{buildSlow:0.##} (mass 100%)");
+            }
 
             if (steps < _buildType.MinLength)
             {
-                sb.Append($"\nСлишком коротко (нужно минимум {RuGrammar.Cells(_buildType.MinLength)})");
+                sb.Append(RoadLocale.Text(
+                    $"\nToo short (minimum {RoadLocale.TilesEn(_buildType.MinLength)} required)",
+                    $"\nСлишком коротко (нужно минимум {RuGrammar.Cells(_buildType.MinLength)})"));
                 PreviewValid = false;
             }
             else if (steps > maxCells)
             {
-                sb.Append($"\nПревышен лимит в {RuGrammar.CellsAcc(maxCells)}");
+                sb.Append(RoadLocale.Text(
+                    $"\nExceeds limit of {RoadLocale.TilesEn(maxCells)}",
+                    $"\nПревышен лимит в {RuGrammar.CellsAcc(maxCells)}"));
                 PreviewValid = false;
             }
             else if (silver < _buildType.MinLength * _buildType.CostPerCell)
             {
-                sb.Append("\nНедостаточно серебра для минимального участка");
+                sb.Append(RoadLocale.Text(
+                    "\nNot enough silver for minimum stretch",
+                    "\nНедостаточно серебра для минимального участка"));
                 PreviewValid = false;
             }
             else
             {
                 if (silver < estCost)
                 {
-                    sb.Append("\nВнимание: серебра хватит не на весь путь");
+                    sb.Append(RoadLocale.Text(
+                        "\nWarning: not enough silver for the entire route",
+                        "\nВнимание: серебра хватит не на весь путь"));
                 }
                 PreviewValid = true;
             }
@@ -270,21 +292,24 @@ public static class RoadTargeterState
         _demolishPrimaryRoad = firstRoad;
         if (steps > maxCells)
         {
-            _lastTooltip = $"Маршрут слишком длинный ({RuGrammar.Cells(steps)} при лимите в {RuGrammar.CellsAcc(maxCells)})";
+            _lastTooltip = RoadLocale.Text(
+                $"Route is too long ({RoadLocale.TilesEn(steps)}, limit is {RoadLocale.TilesEn(maxCells)})",
+                $"Маршрут слишком длинный ({RuGrammar.Cells(steps)} при лимите в {RuGrammar.CellsAcc(maxCells)})");
             PreviewValid = false;
         }
         else if (intactOnRoute == 0 || firstRoad == null)
         {
-            _lastTooltip = $"На маршруте ({RuGrammar.Cells(steps)}) нет целых участков дорог для сноса";
+            _lastTooltip = RoadLocale.Text(
+                $"No intact road segments to demolish along route ({RoadLocale.TilesEn(steps)})",
+                $"На маршруте ({RuGrammar.Cells(steps)}) нет целых участков дорог для сноса");
             PreviewValid = false;
         }
         else
         {
             var slow = comp.ComputeDemolishSlowdown(firstRoad);
-            _lastTooltip =
-                $"Снос: {firstRoad.Name}\n" +
-                $"Сегментов на пути: {intactOnRoute} из {steps}\n" +
-                $"Замедление сноса: ×{slow:0.##}";
+            _lastTooltip = RoadLocale.IsRussian
+                ? $"Снос: {firstRoad.Name}\nСегментов на пути: {intactOnRoute} из {steps}\nЗамедление сноса: ×{slow:0.##}"
+                : $"Demolish: {firstRoad.Name}\nSegments on route: {intactOnRoute} of {steps}\nDemolition slowdown: ×{slow:0.##}";
             PreviewValid = true;
         }
     }
@@ -317,10 +342,14 @@ internal static class Patch_Caravan_RoadGizmos
         {
             list.Add(new Command_Action
             {
-                defaultLabel = "Отменить план дороги",
+                defaultLabel = RoadLocale.Text("Cancel road plan", "Отменить план дороги"),
                 defaultDesc = plan.IsBuild
-                    ? $"Отменить строительство дороги ({plan.CompletedEdges.Count} из {RuGrammar.CellsGen(plan.MinLength)} мин.). Если минимум не пройден — участок откатится."
-                    : $"Отменить снос дороги ({RuGrammar.DemolishedCellsPhrase(plan.CompletedEdges.Count, capitalized: false)}, руины останутся на карте).",
+                    ? RoadLocale.Text(
+                        $"Cancel road construction ({plan.CompletedEdges.Count} of {RoadLocale.TilesEn(plan.MinLength)} min.). If minimum is not reached, the stretch will be rolled back.",
+                        $"Отменить строительство дороги ({plan.CompletedEdges.Count} из {RuGrammar.CellsGen(plan.MinLength)} мин.). Если минимум не пройден — участок откатится.")
+                    : RoadLocale.Text(
+                        $"Cancel road demolition ({RoadLocale.DemolishedTilesPhrase(plan.CompletedEdges.Count, capitalized: false)}; ruins will remain on the map).",
+                        $"Отменить снос дороги ({RuGrammar.DemolishedCellsPhrase(plan.CompletedEdges.Count, capitalized: false)}, руины останутся на карте)."),
                 icon = TexCommand.ClearPrioritizedWork,
                 action = () => comp.CancelPlanManual(__instance)
             });
@@ -332,8 +361,8 @@ internal static class Patch_Caravan_RoadGizmos
         {
             list.Add(new Command_Action
             {
-                defaultLabel = "Построить дорогу",
-                defaultDesc = "Открыть меню строительства и сноса дорог караваном.",
+                defaultLabel = RoadLocale.Text("Build road", "Построить дорогу"),
+                defaultDesc = RoadLocale.Text("Open the caravan road construction and demolition menu.", "Открыть меню строительства и сноса дорог караваном."),
                 icon = RoadIcons.RoadBuild,
                 action = () => Find.WindowStack.Add(new Dialog_BuildRoad(__instance))
             });
@@ -357,11 +386,15 @@ internal static class Patch_Caravan_RoadInspectString
         if (plan.IsBuild)
         {
             var label = comp.GetRoadTypeConfig(plan.RoadDefName)?.Label ?? plan.RoadDefName;
-            line = $"Стройка {RuGrammar.RoadTypeGen(plan.RoadDefName, label)}: {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(total)} • Потрачено {plan.SpentSilver} (×{plan.SlowdownMultiplier:0.##})";
+            line = RoadLocale.IsRussian
+                ? $"Стройка {RuGrammar.RoadTypeGen(plan.RoadDefName, label)}: {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(total)} • Потрачено {plan.SpentSilver} (×{plan.SlowdownMultiplier:0.##})"
+                : $"Building {RoadLocale.RoadTypeLower(plan.RoadDefName, label)}: {plan.CompletedEdges.Count} of {RoadLocale.TilesEn(total)} • Spent {plan.SpentSilver} (×{plan.SlowdownMultiplier:0.##})";
         }
         else
         {
-            line = $"Снос дороги: {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(total)} • Бесплатно (×{plan.SlowdownMultiplier:0.##})";
+            line = RoadLocale.IsRussian
+                ? $"Снос дороги: {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(total)} • Бесплатно (×{plan.SlowdownMultiplier:0.##})"
+                : $"Demolishing road: {plan.CompletedEdges.Count} of {RoadLocale.TilesEn(total)} • Free (×{plan.SlowdownMultiplier:0.##})";
         }
 
         __result = string.IsNullOrEmpty(__result) ? line : $"{__result}\n{line}";
@@ -400,10 +433,14 @@ internal static class Patch_TilesPerDayCalculator_RoadSlowdown
 
             if (explanation != null)
             {
-                var label = plan.IsBuild ? "Стройка дороги" : "Снос дороги";
+                var label = plan.IsBuild
+                    ? RoadLocale.Text("Road construction", "Стройка дороги")
+                    : RoadLocale.Text("Road demolition", "Снос дороги");
                 explanation.AppendLine();
                 explanation.AppendLine($"{label}: ÷{plan.SlowdownMultiplier:0.##}");
-                explanation.Append($"Итого с учётом работ: {__result:0.#} кл./д");
+                explanation.Append(RoadLocale.Text(
+                    $"Final speed with road work: {__result:0.#} tiles/day",
+                    $"Итого с учётом работ: {__result:0.#} кл./д"));
             }
         }
         finally

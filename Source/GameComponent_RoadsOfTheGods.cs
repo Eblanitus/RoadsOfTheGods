@@ -1,3 +1,6 @@
+using System.Collections;
+using System.Reflection;
+using HarmonyLib;
 using RimWorld;
 using RimWorld.Planet;
 using UnityEngine;
@@ -27,6 +30,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
     private List<CaravanRoadPlan> _activePlans = new();
     private long _nextRoadId = 1;
     private bool _ancientInitialized;
+    private int _manualRegenSalt;
 
     private readonly Dictionary<ulong, RoadObject> _edgeToRoad = new();
     private readonly Dictionary<int, List<RoadObject>> _tileToRoads = new();
@@ -47,6 +51,14 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
     public int SelectedTileRoadIndex => _selectedRoadVariantIndex;
     public IReadOnlyList<CaravanRoadPlan> ActivePlans => _activePlans;
     public IReadOnlyList<RoadObject> AllRoads => _roads;
+
+    // Cached reflection members for cross-version RimWorld 1.6/1.7 tile inspection
+    private static bool _tileReflectionInit;
+    private static MemberInfo? _tileHillinessMember;
+    private static MemberInfo? _tileTempMember;
+    private static MemberInfo? _tileRiversMember;
+    private static MethodInfo? _worldCoastMethod;
+    private static bool _worldCoastTakesPlanetTile;
 
     public GameComponent_RoadsOfTheGods(Game game)
     {
@@ -79,6 +91,10 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (!_ancientInitialized)
         {
             InitializeAncientRoadsLocally();
+        }
+        else
+        {
+            AutoMigrateMismatchedLanguageRoads();
         }
 
         lock (_gate)
@@ -281,6 +297,172 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         return result;
     }
 
+    // ==================== AUTO-MIGRATION & MANUAL REGENERATION ====================
+
+    private void AutoMigrateMismatchedLanguageRoads()
+    {
+        var isRu = RoadLocale.IsRussian;
+        var migrated = 0;
+
+        lock (_gate)
+        {
+            foreach (var road in _roads)
+            {
+                var isAncient = string.Equals(road.Status, "ancient", StringComparison.OrdinalIgnoreCase);
+                bool needsRegen;
+                if (!isRu)
+                {
+                    needsRegen =
+                        RoadLocale.ContainsCyrillic(road.Name) ||
+                        RoadLocale.ContainsCyrillic(road.History) ||
+                        (isAncient && (RoadLocale.ContainsCyrillic(road.AuthorName) || RoadLocale.ContainsCyrillic(road.CreatedGameDate)));
+                }
+                else
+                {
+                    needsRegen = isAncient && !RoadLocale.ContainsCyrillic(road.History);
+                }
+
+                if (!needsRegen) continue;
+                RegenerateSingleRoadLocked(road, salt: 0);
+                migrated++;
+            }
+        }
+
+        if (migrated > 0)
+        {
+            Log.Message($"[RoadsOfTheGods] Auto-regenerated {migrated} road descriptions to match active language.");
+        }
+    }
+
+    /// <summary>
+    /// Rebuilds titles and chronicles from scratch for all existing roads in the current save
+    /// using the active game language and current generator without touching road geometry or ruins.
+    /// </summary>
+    public int RegenerateAllRoadDescriptions(bool reroll = true)
+    {
+        var salt = reroll ? ++_manualRegenSalt : 0;
+        var count = 0;
+
+        lock (_gate)
+        {
+            foreach (var road in _roads)
+            {
+                RegenerateSingleRoadLocked(road, salt);
+                count++;
+            }
+        }
+
+        if (_selectedTileForRoad >= 0)
+        {
+            UpdateSelectionFromTile(_selectedTileForRoad);
+        }
+
+        Log.Message($"[RoadsOfTheGods] Regenerated descriptions for {count} roads (salt={salt}).");
+        return count;
+    }
+
+    private void RegenerateSingleRoadLocked(RoadObject road, int salt)
+    {
+        var tiles = ExtractRoadTileList(road);
+        var isAncient = string.Equals(road.Status, "ancient", StringComparison.OrdinalIgnoreCase);
+        var geo = BuildGeoContextForTiles(tiles, isAncient);
+        var cellCount = Math.Max(1, road.OriginalCellCount > 0 ? road.OriginalCellCount : road.TotalCount);
+
+        if (isAncient)
+        {
+            var generated = RoadHistoryGenerator.GenerateDetailed(
+                road.Id,
+                "ancient",
+                road.RoadDefName,
+                cellCount,
+                road.OriginalCostSilver,
+                string.Empty,
+                string.Empty,
+                null,
+                geo,
+                vanillaArtTitle: null,
+                vanillaArtDescription: null,
+                salt: salt);
+
+            road.Name = generated.Title;
+            road.History = generated.History;
+            road.AuthorName = generated.AuthorOverride ?? RoadLocale.Text("Ancient builders", "Древние строители");
+            road.CreatedGameDate = generated.EraOverride ?? RoadLocale.Text("Ancient era", "Древняя эпоха");
+            return;
+        }
+
+        // Player road: preserve author/faction/date and persisted build metadata when available
+        geo.PackAnimals = road.PackAnimals?.ToList() ?? new List<string>();
+        geo.Vehicles = road.Vehicles?.ToList() ?? new List<string>();
+        geo.BestArtistName = string.IsNullOrWhiteSpace(road.BestArtistName) ? null : road.BestArtistName;
+        geo.BestArtistLevel = road.BestArtistLevel;
+        geo.BuiltSeason = Enum.IsDefined(typeof(Season), road.BuiltSeason) ? (Season)road.BuiltSeason : Season.Undefined;
+
+        if (road.AuthorName is "Караван" or "Caravan")
+        {
+            road.AuthorName = RoadLocale.Text("Caravan", "Караван");
+        }
+
+        // Ensure vanilla art matches active language (re-roll if script mismatched or empty)
+        var artTitle = road.VanillaArtTitle;
+        var artDesc = road.VanillaArtDescription;
+        var artLanguageMismatch =
+            (!RoadLocale.IsRussian && (RoadLocale.ContainsCyrillic(artTitle) || RoadLocale.ContainsCyrillic(artDesc))) ||
+            (RoadLocale.IsRussian && !string.IsNullOrWhiteSpace(artDesc) && !RoadLocale.ContainsCyrillic(artDesc));
+
+        if (cellCount >= 5 && (artLanguageMismatch || (salt > 0 && string.IsNullOrWhiteSpace(artDesc))))
+        {
+            var (freshTitle, freshDesc) = GenerateVanillaRoadArt(cellCount, caravan: null);
+            artTitle = freshTitle ?? string.Empty;
+            artDesc = freshDesc ?? string.Empty;
+            road.VanillaArtTitle = artTitle;
+            road.VanillaArtDescription = artDesc;
+        }
+        else if (artLanguageMismatch)
+        {
+            artTitle = string.Empty;
+            artDesc = string.Empty;
+            road.VanillaArtTitle = string.Empty;
+            road.VanillaArtDescription = string.Empty;
+        }
+
+        var playerGen = RoadHistoryGenerator.GenerateDetailed(
+            road.Id,
+            "player",
+            road.RoadDefName,
+            cellCount,
+            road.OriginalCostSilver,
+            road.AuthorName,
+            road.FactionName,
+            road.Colonists,
+            geo,
+            vanillaArtTitle: artTitle,
+            vanillaArtDescription: artDesc,
+            salt: salt);
+
+        road.Name = playerGen.Title;
+        road.History = playerGen.History;
+    }
+
+    private static List<int> ExtractRoadTileList(RoadObject road)
+    {
+        var tiles = new List<int>();
+        if (road.Edges.Count > 0)
+        {
+            var seen = new HashSet<int>();
+            foreach (var e in road.Edges)
+            {
+                if (e.TileA >= 0 && seen.Add(e.TileA)) tiles.Add(e.TileA);
+                if (e.TileB >= 0 && seen.Add(e.TileB)) tiles.Add(e.TileB);
+            }
+        }
+        else if (road.SingleTile >= 0)
+        {
+            tiles.Add(road.SingleTile);
+        }
+        return tiles;
+    }
+
     private void InitializeAncientRoadsLocally()
     {
         var seeds = ExtractAncientRoadsFromWorldGrid();
@@ -307,29 +489,41 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
                 var id = _nextRoadId++;
                 var costN = Math.Max(1L, (long)Math.Round(uniqueEdges.Count * typeCfg.CostPerCell * Math.Max(0.01, cfg.AncientCostMultiplier)));
-                var (title, history) = RoadHistoryGenerator.Generate(
+
+                var seedTiles = new List<int>(uniqueEdges.Count + 1);
+                var seenTiles = new HashSet<int>();
+                foreach (var e in uniqueEdges)
+                {
+                    if (seenTiles.Add(e.TileA)) seedTiles.Add(e.TileA);
+                    if (seenTiles.Add(e.TileB)) seedTiles.Add(e.TileB);
+                }
+                var geo = BuildGeoContextForTiles(seedTiles, isAncient: true);
+                if (geo.Biomes.Count == 0 && seed.Biomes.Count > 0)
+                {
+                    geo.Biomes = seed.Biomes.ToList();
+                }
+
+                var generated = RoadHistoryGenerator.GenerateDetailed(
                     id,
                     "ancient",
                     typeCfg.DefName,
-                    typeCfg.Label,
                     uniqueEdges.Count,
                     costN,
-                    "Древние строители",
                     string.Empty,
-                    "Древняя эпоха",
-                    seed.Biomes,
-                    null);
+                    string.Empty,
+                    null,
+                    geo);
 
                 _roads.Add(new RoadObject
                 {
                     Id = id,
-                    Name = title,
-                    History = history,
+                    Name = generated.Title,
+                    History = generated.History,
                     Status = "ancient",
                     RoadDefName = typeCfg.DefName,
-                    AuthorName = "Древние строители",
+                    AuthorName = generated.AuthorOverride ?? RoadLocale.Text("Ancient builders", "Древние строители"),
                     FactionName = string.Empty,
-                    CreatedGameDate = "Древняя эпоха",
+                    CreatedGameDate = generated.EraOverride ?? RoadLocale.Text("Ancient era", "Древняя эпоха"),
                     OriginalCostSilver = costN,
                     OriginalCellCount = uniqueEdges.Count,
                     SingleTile = -1,
@@ -352,8 +546,8 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         string authorName,
         string factionName,
         string gameDate,
-        List<string> biomes,
         List<string> colonists,
+        RoadGeoContext geo,
         string? artTitle,
         string? artDescription)
     {
@@ -411,26 +605,24 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             var cellCount = isSingleTile ? 1 : newEdges.Count;
             var costSilver = (long)cellCount * typeCfg.CostPerCell;
             var id = _nextRoadId++;
-            var (title, history) = RoadHistoryGenerator.Generate(
+            var generated = RoadHistoryGenerator.GenerateDetailed(
                 id,
                 "player",
                 typeCfg.DefName,
-                typeCfg.Label,
                 cellCount,
                 costSilver,
                 authorName,
                 factionName,
-                gameDate,
-                biomes,
                 colonists,
+                geo,
                 artTitle,
                 artDescription);
 
             created = new RoadObject
             {
                 Id = id,
-                Name = title,
-                History = history,
+                Name = generated.Title,
+                History = generated.History,
                 Status = "player",
                 RoadDefName = typeCfg.DefName,
                 AuthorName = authorName,
@@ -440,7 +632,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                 OriginalCellCount = cellCount,
                 SingleTile = isSingleTile ? singleTile : -1,
                 SingleTileBroken = false,
-                Edges = newEdges
+                Edges = newEdges,
+                Colonists = colonists.ToList(),
+                PackAnimals = geo.PackAnimals.ToList(),
+                Vehicles = geo.Vehicles.ToList(),
+                BestArtistName = geo.BestArtistName ?? string.Empty,
+                BestArtistLevel = geo.BestArtistLevel,
+                BuiltSeason = (int)geo.BuiltSeason,
+                VanillaArtTitle = artTitle ?? string.Empty,
+                VanillaArtDescription = artDescription ?? string.Empty
             };
 
             _roads.Add(created);
@@ -821,6 +1021,229 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         }
     }
 
+    // ==================== WORLD & CARAVAN GEO CONTEXT ====================
+
+    private static void EnsureTileReflectionInitialized()
+    {
+        if (_tileReflectionInit) return;
+        _tileReflectionInit = true;
+
+        var tileType = typeof(SurfaceTile);
+        _tileHillinessMember = (MemberInfo?)AccessTools.Field(tileType, "hilliness")
+                               ?? AccessTools.Property(tileType, "hilliness");
+        _tileTempMember = (MemberInfo?)AccessTools.Field(tileType, "temperature")
+                          ?? AccessTools.Property(tileType, "temperature");
+        _tileRiversMember = (MemberInfo?)AccessTools.Property(tileType, "Rivers")
+                            ?? (MemberInfo?)AccessTools.Field(tileType, "potentialRivers")
+                            ?? AccessTools.Property(tileType, "potentialRivers");
+
+        var worldType = typeof(World);
+        _worldCoastMethod = worldType
+            .GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .FirstOrDefault(m => m.Name == "CoastDirectionAt" && m.GetParameters().Length == 1);
+        if (_worldCoastMethod != null)
+        {
+            _worldCoastTakesPlanetTile = _worldCoastMethod.GetParameters()[0].ParameterType == typeof(PlanetTile);
+        }
+    }
+
+    private static object? ReadMember(MemberInfo? member, object target) => member switch
+    {
+        FieldInfo fi => fi.GetValue(target),
+        PropertyInfo pi => pi.GetValue(target),
+        _ => null
+    };
+
+    private static RoadGeoContext BuildGeoContextForTiles(IReadOnlyList<int> tiles, bool isAncient)
+    {
+        var ctx = new RoadGeoContext();
+        var grid = Find.WorldGrid;
+        var surface = grid?.Surface;
+        if (grid == null || surface == null || tiles.Count == 0) return ctx;
+
+        EnsureTileReflectionInitialized();
+
+        var biomeSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tempSum = 0f;
+        var tempCount = 0;
+
+        for (var i = 0; i < tiles.Count; i++)
+        {
+            var tid = tiles[i];
+            if (tid < 0 || tid >= surface.TilesCount) continue;
+
+            CollectTileBiome(grid, tid, biomeSet);
+
+            var st = grid[tid];
+            if (st == null) continue;
+
+            try
+            {
+                var hillVal = ReadMember(_tileHillinessMember, st)?.ToString();
+                if (string.Equals(hillVal, "Mountainous", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.HasMountains = true;
+                }
+                else if (string.Equals(hillVal, "LargeHills", StringComparison.OrdinalIgnoreCase) ||
+                         string.Equals(hillVal, "SmallHills", StringComparison.OrdinalIgnoreCase))
+                {
+                    ctx.HasHills = true;
+                }
+
+                if (ReadMember(_tileTempMember, st) is float t)
+                {
+                    tempSum += t;
+                    tempCount++;
+                }
+
+                if (!ctx.HasRivers && ReadMember(_tileRiversMember, st) is ICollection riverCol && riverCol.Count > 0)
+                {
+                    ctx.HasRivers = true;
+                }
+
+                if (!ctx.HasCoast && _worldCoastMethod != null && Find.World != null)
+                {
+                    var arg = _worldCoastTakesPlanetTile ? (object)new PlanetTile(tid, surface) : tid;
+                    if (_worldCoastMethod.Invoke(Find.World, new[] { arg }) is Rot4 rot && rot.IsValid)
+                    {
+                        ctx.HasCoast = true;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore any reflection edge case on custom world mods
+            }
+        }
+
+        ctx.Biomes = biomeSet.Take(4).ToList();
+        if (tempCount > 0)
+        {
+            ctx.AvgTemperature = tempSum / tempCount;
+        }
+
+        PopulateNearbySettlements(ctx, tiles, surface, isAncient);
+        return ctx;
+    }
+
+    private static void PopulateNearbySettlements(RoadGeoContext ctx, IReadOnlyList<int> tiles, PlanetLayer surface, bool isAncient)
+    {
+        var settlements = Find.WorldObjects?.Settlements;
+        if (settlements == null || settlements.Count == 0 || tiles.Count == 0) return;
+
+        var avgTile = Mathf.Max(0.1f, surface.AverageTileSize);
+        var maxDist = avgTile * 3.5f;
+
+        var startTile = tiles[0];
+        var endTile = tiles[^1];
+        if (startTile < 0 || startTile >= surface.TilesCount) return;
+
+        var startPos = surface.GetTileCenter(startTile);
+        var endPos = endTile >= 0 && endTile < surface.TilesCount ? surface.GetTileCenter(endTile) : startPos;
+
+        Settlement? bestStart = null;
+        var bestStartDist = maxDist;
+        Settlement? bestEnd = null;
+        var bestEndDist = maxDist;
+        Settlement? nearestFactionSettlement = null;
+        var nearestFactionDist = avgTile * 5.0f;
+
+        foreach (var s in settlements)
+        {
+            if (s == null || !s.Tile.Valid || s.Tile.Layer != surface || string.IsNullOrWhiteSpace(s.Name)) continue;
+            var sPos = surface.GetTileCenter(s.Tile.tileId);
+
+            var dStart = Vector3.Distance(startPos, sPos);
+            if (dStart <= bestStartDist)
+            {
+                bestStartDist = dStart;
+                bestStart = s;
+            }
+
+            if (endTile != startTile)
+            {
+                var dEnd = Vector3.Distance(endPos, sPos);
+                if (dEnd <= bestEndDist)
+                {
+                    bestEndDist = dEnd;
+                    bestEnd = s;
+                }
+            }
+
+            var dMin = Mathf.Min(dStart, Vector3.Distance(endPos, sPos));
+            if (dMin <= nearestFactionDist && s.Faction != null && !string.IsNullOrWhiteSpace(s.Faction.Name))
+            {
+                if (!isAncient || !s.Faction.IsPlayer)
+                {
+                    nearestFactionDist = dMin;
+                    nearestFactionSettlement = s;
+                }
+            }
+        }
+
+        if (bestStart != null)
+        {
+            ctx.StartSettlement = bestStart.Name;
+        }
+        if (bestEnd != null && bestEnd != bestStart)
+        {
+            if (ctx.StartSettlement == null)
+            {
+                ctx.StartSettlement = bestEnd.Name;
+            }
+            else
+            {
+                ctx.EndSettlement = bestEnd.Name;
+            }
+        }
+        if (nearestFactionSettlement?.Faction != null)
+        {
+            ctx.NearbyFaction = nearestFactionSettlement.Faction.Name;
+        }
+    }
+
+    private static void EnrichGeoContextFromCaravan(RoadGeoContext ctx, Caravan? caravan, int ticksAbs, PlanetTile refTile)
+    {
+        if (Find.WorldGrid != null && refTile.Valid)
+        {
+            var longLat = Find.WorldGrid.LongLatOf(refTile);
+            ctx.BuiltSeason = GenDate.Season(ticksAbs, longLat);
+        }
+
+        if (caravan == null) return;
+
+        ctx.Vehicles = VehicleFrameworkCompat.GetVehicleLabels(caravan);
+
+        var animalSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Pawn? bestArtist = null;
+        var bestArtLevel = -1;
+
+        foreach (var p in caravan.PawnsListForReading)
+        {
+            if (p == null) continue;
+            if (p.RaceProps.Animal && !string.IsNullOrWhiteSpace(p.def?.label))
+            {
+                animalSet.Add(p.def.label);
+            }
+            else if (p.RaceProps.Humanlike && p.IsColonist)
+            {
+                var lvl = p.skills?.GetSkill(SkillDefOf.Artistic)?.Level ?? 0;
+                if (lvl > bestArtLevel)
+                {
+                    bestArtLevel = lvl;
+                    bestArtist = p;
+                }
+            }
+        }
+
+        ctx.PackAnimals = animalSet.Take(3).ToList();
+        if (bestArtist != null && bestArtLevel >= 6)
+        {
+            ctx.BestArtistName = bestArtist.LabelShortCap;
+            ctx.BestArtistLevel = bestArtLevel;
+        }
+    }
+
     // ==================== PLAN MANAGEMENT ====================
 
     public bool TryGetActivePlan(Caravan? caravan, out CaravanRoadPlan? plan)
@@ -879,7 +1302,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface) return false;
         if (caravan.Shuttle != null)
         {
-            Messages.Message("Челнок не может строить дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("A shuttle cannot build roads.", "Челнок не может строить дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
@@ -891,38 +1314,38 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         var tile = Find.WorldGrid?[tileId];
         if (tile == null || tile.WaterCovered || Find.World.Impassable(caravan.Tile))
         {
-            Messages.Message("Здесь нельзя построить дорогу: клетка непроходима.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("Cannot build a road here: tile is impassable.", "Здесь нельзя построить дорогу: клетка непроходима."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
         var typeCfg = GetRoadTypeConfig(roadDefName);
         if (typeCfg == null || typeCfg.MinLength > 1)
         {
-            Messages.Message("Одиночную клетку можно поставить только для грунтовой тропы или грунтовой дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("A single tile can only be built for a dirt path or dirt road.", "Одиночную клетку можно поставить только для грунтовой тропы или грунтовой дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
         if (GetAvailableSilver(caravan) < typeCfg.CostPerCell)
         {
-            Messages.Message($"Недостаточно серебра (нужно {typeCfg.CostPerCell}).", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text($"Not enough silver ({typeCfg.CostPerCell} required).", $"Недостаточно серебра (нужно {typeCfg.CostPerCell})."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
         if (!TryTakeSilver(caravan, typeCfg.CostPerCell))
         {
-            Messages.Message("Не удалось списать серебро из инвентаря каравана.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("Failed to deduct silver from the caravan inventory.", "Не удалось списать серебро из инвентаря каравана."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
         var ticksAbs = Find.TickManager?.TicksAbs ?? 0;
         var longLat = Find.WorldGrid != null ? Find.WorldGrid.LongLatOf(caravan.Tile) : Vector2.zero;
         var gameDate = GenDate.DateFullStringAt(ticksAbs, longLat);
-        var biomes = new List<string>();
-        var biomeLabel = tile.PrimaryBiome?.LabelCap.ToString();
-        if (!string.IsNullOrWhiteSpace(biomeLabel)) biomes.Add(biomeLabel);
         var colonists = CollectColonistNames(caravan);
-        var authorName = colonists.Count > 0 ? colonists[0] : "Караван";
+        var authorName = colonists.Count > 0 ? colonists[0] : RoadLocale.Text("Caravan", "Караван");
         var factionName = Faction.OfPlayer?.Name ?? string.Empty;
+
+        var geo = BuildGeoContextForTiles(new List<int> { tileId }, isAncient: false);
+        EnrichGeoContextFromCaravan(geo, caravan, ticksAbs, caravan.Tile);
 
         CommitBuildLocal(
             typeCfg.DefName,
@@ -931,12 +1354,17 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             authorName,
             factionName,
             gameDate,
-            biomes,
             colonists,
+            geo,
             null,
             null);
 
-        Messages.Message($"Построена 1 клетка {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} за {typeCfg.CostPerCell} серебра.", MessageTypeDefOf.PositiveEvent, false);
+        Messages.Message(
+            RoadLocale.Text(
+                $"Built 1 tile of {RoadLocale.RoadTypeLower(typeCfg.DefName, typeCfg.Label)} for {typeCfg.CostPerCell} silver.",
+                $"Построена 1 клетка {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} за {typeCfg.CostPerCell} серебра."),
+            MessageTypeDefOf.PositiveEvent,
+            false);
         return true;
     }
 
@@ -945,7 +1373,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || road == null) return false;
         if (caravan.Shuttle != null)
         {
-            Messages.Message("Челнок не может сносить дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("A shuttle cannot demolish roads.", "Челнок не может сносить дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
@@ -955,7 +1383,10 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         }
         var tileId = caravan.Tile.tileId;
         CommitDemolishLocal(new List<RoadEdge>(), new List<int> { tileId });
-        Messages.Message($"Дорога «{road.Name}» полностью снесена.", MessageTypeDefOf.NeutralEvent, false);
+        Messages.Message(
+            RoadLocale.Text($"Road \"{road.Name}\" completely demolished.", $"Дорога «{road.Name}» полностью снесена."),
+            MessageTypeDefOf.NeutralEvent,
+            false);
         return true;
     }
 
@@ -964,7 +1395,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || typeCfg == null || routeTiles.Count < 2) return false;
         if (caravan.Shuttle != null)
         {
-            Messages.Message("Челнок не может строить дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("A shuttle cannot build roads.", "Челнок не может строить дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
@@ -974,28 +1405,43 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         }
         if (TryGetActivePlan(caravan, out _))
         {
-            Messages.Message("У этого каравана уже есть активный план дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("This caravan already has an active road plan.", "У этого каравана уже есть активный план дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
         var edgeCount = routeTiles.Count - 1;
         if (edgeCount < typeCfg.MinLength)
         {
-            Messages.Message($"Минимальная длина для {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} — {RuGrammar.Cells(typeCfg.MinLength)}.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(
+                RoadLocale.Text(
+                    $"Minimum length for {RoadLocale.RoadTypeLower(typeCfg.DefName, typeCfg.Label)} is {RoadLocale.TilesEn(typeCfg.MinLength)}.",
+                    $"Минимальная длина для {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} — {RuGrammar.Cells(typeCfg.MinLength)}."),
+                MessageTypeDefOf.RejectInput,
+                false);
             return false;
         }
 
         var maxCells = Math.Min(typeCfg.MaxPlanLength, GetConfigSnapshot().MaxPlanCells);
         if (edgeCount > maxCells)
         {
-            Messages.Message($"Максимум за один план — {RuGrammar.Cells(maxCells)}.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(
+                RoadLocale.Text(
+                    $"Maximum per single plan is {RoadLocale.TilesEn(maxCells)}.",
+                    $"Максимум за один план — {RuGrammar.Cells(maxCells)}."),
+                MessageTypeDefOf.RejectInput,
+                false);
             return false;
         }
 
         var available = GetAvailableSilver(caravan);
         if (available < typeCfg.CostPerCell)
         {
-            Messages.Message($"В караване нет серебра даже на первый шаг ({typeCfg.CostPerCell}).", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(
+                RoadLocale.Text(
+                    $"Not enough silver in caravan even for the first tile ({typeCfg.CostPerCell}).",
+                    $"В караване нет серебра даже на первый шаг ({typeCfg.CostPerCell})."),
+                MessageTypeDefOf.RejectInput,
+                false);
             return false;
         }
 
@@ -1023,7 +1469,9 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         VehicleFrameworkCompat.StartPath(caravan, new PlanetTile(plan.DestTile, caravan.Tile.Layer));
 
         Messages.Message(
-            $"Караван начал строительство {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} ({RuGrammar.Cells(edgeCount)}, замедление ×{buildSlowdown:0.##}, вес 100%).",
+            RoadLocale.Text(
+                $"Caravan started building {RoadLocale.RoadTypeLower(typeCfg.DefName, typeCfg.Label)} ({RoadLocale.TilesEn(edgeCount)}, slowdown ×{buildSlowdown:0.##}, mass 100%).",
+                $"Караван начал строительство {RuGrammar.RoadTypeGen(typeCfg.DefName, typeCfg.Label)} ({RuGrammar.Cells(edgeCount)}, замедление ×{buildSlowdown:0.##}, вес 100%)."),
             MessageTypeDefOf.PositiveEvent,
             false);
         return true;
@@ -1034,7 +1482,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         if (caravan == null || !caravan.Tile.Valid || caravan.Tile.Layer != Find.WorldGrid?.Surface || routeTiles.Count < 2 || primaryRoad == null) return false;
         if (caravan.Shuttle != null)
         {
-            Messages.Message("Челнок не может сносить дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("A shuttle cannot demolish roads.", "Челнок не может сносить дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
         if (VehicleFrameworkCompat.IsUnsupportedVehicleCaravan(caravan, out var vfReason))
@@ -1044,7 +1492,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         }
         if (TryGetActivePlan(caravan, out _))
         {
-            Messages.Message("У этого каравана уже есть активный план дороги.", MessageTypeDefOf.RejectInput, false);
+            Messages.Message(RoadLocale.Text("This caravan already has an active road plan.", "У этого каравана уже есть активный план дороги."), MessageTypeDefOf.RejectInput, false);
             return false;
         }
 
@@ -1071,7 +1519,9 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         VehicleFrameworkCompat.StartPath(caravan, new PlanetTile(plan.DestTile, caravan.Tile.Layer));
 
         Messages.Message(
-            $"Караван начал снос дороги «{primaryRoad.Name}» (замедление ×{slowdown:0.##}, цена 0 серебра).",
+            RoadLocale.Text(
+                $"Caravan started demolishing \"{primaryRoad.Name}\" (slowdown ×{slowdown:0.##}, cost 0 silver).",
+                $"Караван начал снос дороги «{primaryRoad.Name}» (замедление ×{slowdown:0.##}, цена 0 серебра)."),
             MessageTypeDefOf.NeutralEvent,
             false);
         return true;
@@ -1081,7 +1531,7 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
     {
         if (!TryGetActivePlan(caravan, out var plan) || plan == null) return;
         VehicleFrameworkCompat.StopDead(caravan);
-        FinishOrRollbackPlan(plan, caravan, reason: "отменён игроком");
+        FinishOrRollbackPlan(plan, caravan, reason: RoadLocale.Text("canceled by player", "отменён игроком"));
     }
 
     private void TickActivePlans()
@@ -1103,7 +1553,10 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                     RecordSingleFinalEdgeBeforeSettlementEntry(plan);
                 }
 
-                FinishOrRollbackPlan(plan, null, reason: plan.LastObservedTile == plan.DestTile ? "маршрут завершён" : "караван покинул карту мира");
+                var doneReason = plan.LastObservedTile == plan.DestTile
+                    ? RoadLocale.Text("route completed", "маршрут завершён")
+                    : RoadLocale.Text("caravan left the world map", "караван покинул карту мира");
+                FinishOrRollbackPlan(plan, null, reason: doneReason);
                 continue;
             }
 
@@ -1158,14 +1611,17 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                 if (abortedForSilver)
                 {
                     VehicleFrameworkCompat.StopDead(caravan);
-                    Messages.Message("В караване закончилось серебро — строительство дороги остановлено.", MessageTypeDefOf.RejectInput, false);
-                    FinishOrRollbackPlan(plan, caravan, reason: "нехватка серебра");
+                    Messages.Message(
+                        RoadLocale.Text("Caravan ran out of silver — road construction stopped.", "В караване закончилось серебро — строительство дороги остановлено."),
+                        MessageTypeDefOf.RejectInput,
+                        false);
+                    FinishOrRollbackPlan(plan, caravan, reason: RoadLocale.Text("out of silver", "нехватка серебра"));
                     continue;
                 }
 
                 if (plan.LastObservedTile == plan.DestTile)
                 {
-                    FinishOrRollbackPlan(plan, caravan, reason: "маршрут завершён");
+                    FinishOrRollbackPlan(plan, caravan, reason: RoadLocale.Text("route completed", "маршрут завершён"));
                     continue;
                 }
             }
@@ -1180,7 +1636,10 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
                 if (destChanged || stopped)
                 {
-                    FinishOrRollbackPlan(plan, caravan, reason: destChanged ? "маршрут перенаправлен" : "караван остановлен");
+                    var stopReason = destChanged
+                        ? RoadLocale.Text("route redirected", "маршрут перенаправлен")
+                        : RoadLocale.Text("caravan stopped", "караван остановлен");
+                    FinishOrRollbackPlan(plan, caravan, reason: stopReason);
                 }
             }
         }
@@ -1261,7 +1720,9 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                 _activePlans.Remove(plan);
                 ApplyRegistryToWorldGrid();
                 Messages.Message(
-                    $"Строительство прервано ({reason}): пройдено {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(plan.MinLength)}, участок откачен.",
+                    RoadLocale.Text(
+                        $"Construction aborted ({reason}): completed {plan.CompletedEdges.Count} of {RoadLocale.TilesEn(plan.MinLength)}, stretch rolled back.",
+                        $"Строительство прервано ({reason}): пройдено {plan.CompletedEdges.Count} из {RuGrammar.CellsGen(plan.MinLength)}, участок откачен."),
                     MessageTypeDefOf.NeutralEvent,
                     false);
                 return;
@@ -1269,18 +1730,38 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
 
             var edgesSnapshot = new List<RoadEdge>(plan.CompletedEdges);
             var ticksAbs = Find.TickManager?.TicksAbs ?? 0;
-            var gameDate = caravan != null && caravan.Tile.Valid && Find.WorldGrid != null
-                ? GenDate.DateFullStringAt(ticksAbs, Find.WorldGrid.LongLatOf(caravan.Tile))
-                : string.Empty;
-            var biomes = CollectPathBiomes(plan.PlannedTiles);
-            var colonists = caravan != null ? CollectColonistNames(caravan) : new List<string>();
-            var authorName = colonists.Count > 0 ? colonists[0] : (Faction.OfPlayer?.Name ?? "Караван");
-            var factionName = Faction.OfPlayer?.Name ?? string.Empty;
-            var (artTitle, artDescription) = GenerateVanillaRoadArt(edgesSnapshot.Count);
-
             var focusTile = plan.LastObservedTile >= 0
                 ? plan.LastObservedTile
                 : (edgesSnapshot.Count > 0 ? edgesSnapshot[^1].TileB : -1);
+            var refTile = caravan != null && caravan.Tile.Valid
+                ? caravan.Tile
+                : (focusTile >= 0 ? new PlanetTile(focusTile) : PlanetTile.Invalid);
+
+            var gameDate = refTile.Valid && Find.WorldGrid != null
+                ? GenDate.DateFullStringAt(ticksAbs, Find.WorldGrid.LongLatOf(refTile))
+                : string.Empty;
+
+            var completedTiles = new List<int>(edgesSnapshot.Count + 1);
+            if (plan.PlannedTiles.Count > 0)
+            {
+                completedTiles.AddRange(plan.PlannedTiles.Take(edgesSnapshot.Count + 1));
+            }
+            else
+            {
+                foreach (var e in edgesSnapshot)
+                {
+                    if (!completedTiles.Contains(e.TileA)) completedTiles.Add(e.TileA);
+                    if (!completedTiles.Contains(e.TileB)) completedTiles.Add(e.TileB);
+                }
+            }
+
+            var geo = BuildGeoContextForTiles(completedTiles, isAncient: false);
+            EnrichGeoContextFromCaravan(geo, caravan, ticksAbs, refTile);
+
+            var colonists = caravan != null ? CollectColonistNames(caravan) : new List<string>();
+            var authorName = colonists.Count > 0 ? colonists[0] : (Faction.OfPlayer?.Name ?? RoadLocale.Text("Caravan", "Караван"));
+            var factionName = Faction.OfPlayer?.Name ?? string.Empty;
+            var (artTitle, artDescription) = GenerateVanillaRoadArt(edgesSnapshot.Count, caravan);
 
             lock (_gate)
             {
@@ -1298,24 +1779,33 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
                 authorName,
                 factionName,
                 gameDate,
-                biomes,
                 colonists,
+                geo,
                 artTitle,
                 artDescription);
 
             if (road != null)
             {
-                var typeLabel = GetRoadTypeConfig(road.RoadDefName)?.Label ?? road.RoadDefName;
-                Messages.Message($"Дорога «{road.Name}» ({RuGrammar.Cells(road.OriginalCellCount)}) достроена!", MessageTypeDefOf.PositiveEvent, false);
+                var typeLabel = RoadLocale.RoadTypeLabel(road.RoadDefName, GetRoadTypeConfig(road.RoadDefName)?.Label);
+                Messages.Message(
+                    RoadLocale.Text(
+                        $"Road \"{road.Name}\" ({RoadLocale.TilesEn(road.OriginalCellCount)}) completed!",
+                        $"Дорога «{road.Name}» ({RuGrammar.Cells(road.OriginalCellCount)}) достроена!"),
+                    MessageTypeDefOf.PositiveEvent,
+                    false);
 
-                var letterText =
-                    $"Караван завершил строительство {RuGrammar.RoadTypeGen(road.RoadDefName, typeLabel)} «{road.Name}» протяжённостью в {RuGrammar.CellsAcc(road.OriginalCellCount)}.\n" +
-                    $"Потрачено серебра: {road.OriginalCostSilver}.\n\n" +
-                    $"{road.History}";
+                var letterText = RoadLocale.IsRussian
+                    ? $"Караван завершил строительство {RuGrammar.RoadTypeGen(road.RoadDefName, typeLabel)} «{road.Name}» протяжённостью в {RuGrammar.CellsAcc(road.OriginalCellCount)}.\nПотрачено серебра: {road.OriginalCostSilver}.\n\n{road.History}"
+                    : $"Your caravan finished building the {RoadLocale.RoadTypeLower(road.RoadDefName, typeLabel)} \"{road.Name}\" spanning {RoadLocale.TilesEn(road.OriginalCellCount)}.\nSilver spent: {road.OriginalCostSilver}.\n\n{road.History}";
+
                 var lookTargets = focusTile >= 0 && Find.WorldGrid != null && focusTile < Find.WorldGrid.TilesCount
                     ? new LookTargets(new GlobalTargetInfo(new PlanetTile(focusTile)))
                     : LookTargets.Invalid;
-                Find.LetterStack?.ReceiveLetter("Дорога достроена", letterText, LetterDefOf.PositiveEvent, lookTargets);
+                Find.LetterStack?.ReceiveLetter(
+                    RoadLocale.Text("Road completed", "Дорога достроена"),
+                    letterText,
+                    LetterDefOf.PositiveEvent,
+                    lookTargets);
             }
             return;
         }
@@ -1341,11 +1831,21 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             var (_, deletedIds) = CommitDemolishLocal(edgesSnapshot, new List<int>());
             if (deletedIds.Count > 0)
             {
-                Messages.Message($"Снос завершён: {RuGrammar.RoadsDestroyedPhrase(deletedIds.Count)}.", MessageTypeDefOf.NeutralEvent, false);
+                Messages.Message(
+                    RoadLocale.Text(
+                        $"Demolition complete: {RoadLocale.RoadsDestroyedPhrase(deletedIds.Count)}.",
+                        $"Снос завершён: {RuGrammar.RoadsDestroyedPhrase(deletedIds.Count)}."),
+                    MessageTypeDefOf.NeutralEvent,
+                    false);
             }
             else
             {
-                Messages.Message($"{RuGrammar.DemolishedCellsPhrase(edgesSnapshot.Count)}. Руины остались на карте.", MessageTypeDefOf.NeutralEvent, false);
+                Messages.Message(
+                    RoadLocale.Text(
+                        $"{RoadLocale.DemolishedTilesPhrase(edgesSnapshot.Count)}. Ruins remain on the map.",
+                        $"{RuGrammar.DemolishedCellsPhrase(edgesSnapshot.Count)}. Руины остались на карте."),
+                    MessageTypeDefOf.NeutralEvent,
+                    false);
             }
         }
     }
@@ -1416,13 +1916,15 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         caravan.RecacheInventory();
     }
 
-    private static (string? Title, string? Description) GenerateVanillaRoadArt(int cellCount)
+    private static (string? Title, string? Description) GenerateVanillaRoadArt(int cellCount, Caravan? caravan)
     {
         if (cellCount < 5) return (null, null);
 
         try
         {
-            var taleRef = Find.TaleManager?.GetRandomTaleReferenceForArt(ArtGenerationContext.Colony) ?? TaleReference.Taleless;
+            TaleReference? taleRef = TryPickBuilderTaleReference(caravan);
+            taleRef ??= Find.TaleManager?.GetRandomTaleReferenceForArt(ArtGenerationContext.Colony) ?? TaleReference.Taleless;
+
             var namePack = DefDatabase<RulePackDef>.GetNamedSilentFail("NamerArtCommon");
             var descPack = DefDatabase<RulePackDef>.GetNamedSilentFail("ArtDescription_Sculpture");
 
@@ -1451,6 +1953,52 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
         }
     }
 
+    /// <summary>
+    /// Prefers RimWorld tales involving colonists from the building caravan before falling back to random colony tales.
+    /// </summary>
+    private static TaleReference? TryPickBuilderTaleReference(Caravan? caravan)
+    {
+        if (caravan == null || Find.TaleManager == null) return null;
+
+        var builders = caravan.PawnsListForReading
+            .Where(p => p != null && p.RaceProps.Humanlike && p.IsColonist)
+            .ToList();
+        if (builders.Count == 0) return null;
+
+        var allTales = Find.TaleManager.AllTalesListForReading;
+        if (allTales == null || allTales.Count == 0) return null;
+
+        var unusedMatches = new List<Tale>();
+        var anyMatches = new List<Tale>();
+
+        foreach (var tale in allTales)
+        {
+            if (tale == null || !tale.def.usableForArt) continue;
+            var concernsBuilder = false;
+            for (var i = 0; i < builders.Count; i++)
+            {
+                if (tale.Concerns(builders[i]))
+                {
+                    concernsBuilder = true;
+                    break;
+                }
+            }
+            if (!concernsBuilder) continue;
+
+            anyMatches.Add(tale);
+            if (tale.Unused)
+            {
+                unusedMatches.Add(tale);
+            }
+        }
+
+        var pool = unusedMatches.Count > 0 ? unusedMatches : anyMatches;
+        if (pool.Count == 0) return null;
+
+        var chosen = pool[Rand.Range(0, pool.Count)];
+        return new TaleReference(chosen);
+    }
+
     private static List<string> CollectColonistNames(Caravan caravan)
     {
         var names = new List<string>();
@@ -1462,18 +2010,6 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             }
         }
         return names;
-    }
-
-    private static List<string> CollectPathBiomes(List<int> tiles)
-    {
-        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var grid = Find.WorldGrid;
-        if (grid == null) return new List<string>();
-        foreach (var tileId in tiles)
-        {
-            CollectTileBiome(grid, tileId, set);
-        }
-        return set.Take(5).ToList();
     }
 
     private static RoadConfig BuildConfigFromSettings()
@@ -1496,11 +2032,11 @@ public sealed class GameComponent_RoadsOfTheGods : GameComponent
             AncientCostMultiplier = Math.Max(0.1, s.AncientCostMultiplier),
             RoadTypes = new List<RoadTypeConfig>
             {
-                new() { DefName = "DirtPath", Label = "Грунтовая тропа", Category = "Грунтовка", CostPerCell = Math.Max(1, (int)Math.Round(10 * costMult)), MinLength = 1, MaxPlanLength = maxCells, MovementCostMultiplier = 0.90, BuildSlowdown = Math.Max(1.0, 1.5 * buildSlowMult), Priority = 10 },
-                new() { DefName = "DirtRoad", Label = "Грунтовая дорога", Category = "Грунтовка", CostPerCell = Math.Max(1, (int)Math.Round(20 * costMult)), MinLength = 1, MaxPlanLength = maxCells, MovementCostMultiplier = 0.80, BuildSlowdown = Math.Max(1.0, 2.0 * buildSlowMult), Priority = 20 },
-                new() { DefName = "StoneRoad", Label = "Каменная дорога", Category = "Каменная дорога", CostPerCell = Math.Max(1, (int)Math.Round(25 * costMult)), MinLength = 2, MaxPlanLength = maxCells, MovementCostMultiplier = 0.70, BuildSlowdown = Math.Max(1.0, 3.5 * buildSlowMult), Priority = 30 },
-                new() { DefName = "AncientAsphaltRoad", Label = "Асфальтовая дорога", Category = "Асфальтовая дорога", CostPerCell = Math.Max(1, (int)Math.Round(30 * costMult)), MinLength = 3, MaxPlanLength = maxCells, MovementCostMultiplier = 0.60, BuildSlowdown = Math.Max(1.0, 5.0 * buildSlowMult), Priority = 40 },
-                new() { DefName = "AncientAsphaltHighway", Label = "Асфальтовое шоссе", Category = "Асфальтовое шоссе", CostPerCell = Math.Max(1, (int)Math.Round(50 * costMult)), MinLength = 5, MaxPlanLength = maxCells, MovementCostMultiplier = 0.50, BuildSlowdown = Math.Max(1.0, 8.0 * buildSlowMult), Priority = 50 }
+                new() { DefName = "DirtPath", Label = RoadLocale.RoadTypeLabel("DirtPath"), Category = RoadLocale.RoadTypeCategory("DirtPath"), CostPerCell = Math.Max(1, (int)Math.Round(10 * costMult)), MinLength = 1, MaxPlanLength = maxCells, MovementCostMultiplier = 0.90, BuildSlowdown = Math.Max(1.0, 1.5 * buildSlowMult), Priority = 10 },
+                new() { DefName = "DirtRoad", Label = RoadLocale.RoadTypeLabel("DirtRoad"), Category = RoadLocale.RoadTypeCategory("DirtRoad"), CostPerCell = Math.Max(1, (int)Math.Round(20 * costMult)), MinLength = 1, MaxPlanLength = maxCells, MovementCostMultiplier = 0.80, BuildSlowdown = Math.Max(1.0, 2.0 * buildSlowMult), Priority = 20 },
+                new() { DefName = "StoneRoad", Label = RoadLocale.RoadTypeLabel("StoneRoad"), Category = RoadLocale.RoadTypeCategory("StoneRoad"), CostPerCell = Math.Max(1, (int)Math.Round(25 * costMult)), MinLength = 2, MaxPlanLength = maxCells, MovementCostMultiplier = 0.70, BuildSlowdown = Math.Max(1.0, 3.5 * buildSlowMult), Priority = 30 },
+                new() { DefName = "AncientAsphaltRoad", Label = RoadLocale.RoadTypeLabel("AncientAsphaltRoad"), Category = RoadLocale.RoadTypeCategory("AncientAsphaltRoad"), CostPerCell = Math.Max(1, (int)Math.Round(30 * costMult)), MinLength = 3, MaxPlanLength = maxCells, MovementCostMultiplier = 0.60, BuildSlowdown = Math.Max(1.0, 5.0 * buildSlowMult), Priority = 40 },
+                new() { DefName = "AncientAsphaltHighway", Label = RoadLocale.RoadTypeLabel("AncientAsphaltHighway"), Category = RoadLocale.RoadTypeCategory("AncientAsphaltHighway"), CostPerCell = Math.Max(1, (int)Math.Round(50 * costMult)), MinLength = 5, MaxPlanLength = maxCells, MovementCostMultiplier = 0.50, BuildSlowdown = Math.Max(1.0, 8.0 * buildSlowMult), Priority = 50 }
             }
         };
     }

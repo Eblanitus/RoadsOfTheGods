@@ -142,14 +142,14 @@ public sealed class Dialog_BuildRoad : Window
             TextAnchor.MiddleLeft,
             lowSilver ? DangerColor : TextColor,
             GameFont.Small);
-        TooltipHandler.TipRegion(silverRect, $"Доступно серебра в караване: {silverText}");
+        TooltipHandler.TipRegion(silverRect, RoadLocale.Text($"Silver available in caravan: {silverText}", $"Доступно серебра в караване: {silverText}"));
 
         var leftLimit = silverRect.x - 10f;
         if (lowSilver)
         {
             var warningText = _silver <= 0
-                ? "Караван не взял с собой серебро"
-                : $"Серебра меньше {minPrice} — не хватит на стройку";
+                ? RoadLocale.Text("Caravan has no silver", "Караван не взял с собой серебро")
+                : RoadLocale.Text($"Less than {minPrice} silver — not enough to build", $"Серебра меньше {minPrice} — не хватит на стройку");
             Text.Font = GameFont.Tiny;
             var warnWidth = Mathf.Min(230f, Text.CalcSize(warningText).x + 6f);
             var warnRect = new Rect(leftLimit - warnWidth, headerRect.y, warnWidth, HeaderHeight);
@@ -160,7 +160,7 @@ public sealed class Dialog_BuildRoad : Window
         var titleWidth = Mathf.Max(80f, leftLimit - headerRect.x - 4f);
         DrawText(
             new Rect(headerRect.x + 4f, headerRect.y, titleWidth, HeaderHeight),
-            "Строительство дороги",
+            RoadLocale.Text("Road Construction", "Строительство дороги"),
             TextAnchor.MiddleLeft,
             TextColor,
             GameFont.Small);
@@ -171,19 +171,19 @@ public sealed class Dialog_BuildRoad : Window
 
     private void DrawTableHeader(Rect rect, TableColumns cols)
     {
-        DrawText(cols.Preview with { y = rect.y, height = rect.height }, "Вид", TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
-        DrawText(cols.Name with { y = rect.y, height = rect.height }, "Тип дороги", TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
-        DrawText(cols.MoveSpeed with { y = rect.y, height = rect.height }, "Скорость\nпередвижения", TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
-        DrawText(cols.BuildSpeed with { y = rect.y, height = rect.height }, "Скорость\nстроительства", TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
-        DrawText(cols.Price with { y = rect.y, height = rect.height }, "Цена", TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
-        DrawText(cols.Actions with { y = rect.y, height = rect.height }, "Построить", TextAnchor.MiddleRight, TextDim, GameFont.Tiny);
+        DrawText(cols.Preview with { y = rect.y, height = rect.height }, RoadLocale.Text("Preview", "Вид"), TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
+        DrawText(cols.Name with { y = rect.y, height = rect.height }, RoadLocale.Text("Road type", "Тип дороги"), TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
+        DrawText(cols.MoveSpeed with { y = rect.y, height = rect.height }, RoadLocale.Text("Travel speed", "Скорость\nпередвижения"), TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
+        DrawText(cols.BuildSpeed with { y = rect.y, height = rect.height }, RoadLocale.Text("Build speed", "Скорость\nстроительства"), TextAnchor.MiddleCenter, TextDim, GameFont.Tiny);
+        DrawText(cols.Price with { y = rect.y, height = rect.height }, RoadLocale.Text("Cost", "Цена"), TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
+        DrawText(cols.Actions with { y = rect.y, height = rect.height }, RoadLocale.Text("Build", "Построить"), TextAnchor.MiddleRight, TextDim, GameFont.Tiny);
     }
 
     private void DrawRows(Rect viewRect, TableColumns cols)
     {
         if (_types.Count == 0)
         {
-            DrawText(viewRect, "Нет доступных типов дорог", TextAnchor.MiddleCenter, TextDim, GameFont.Small);
+            DrawText(viewRect, RoadLocale.Text("No road types available", "Нет доступных типов дорог"), TextAnchor.MiddleCenter, TextDim, GameFont.Small);
             return;
         }
 
@@ -235,8 +235,8 @@ public sealed class Dialog_BuildRoad : Window
 
         var nameRect = new Rect(cols.Name.x, rowRect.y + 5f, cols.Name.width, 20f);
         var minRect = new Rect(cols.Name.x, rowRect.y + 24f, cols.Name.width, 16f);
-        DrawText(nameRect, typeCfg.Label, TextAnchor.MiddleLeft, TextColor, GameFont.Small);
-        DrawText(minRect, $"мин. {RuGrammar.Cells(typeCfg.MinLength)}", TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
+        DrawText(nameRect, RoadLocale.RoadTypeLabel(typeCfg.DefName, typeCfg.Label), TextAnchor.MiddleLeft, TextColor, GameFont.Small);
+        DrawText(minRect, RoadLocale.Text($"min. {RoadLocale.TilesEn(typeCfg.MinLength)}", $"мин. {RuGrammar.Cells(typeCfg.MinLength)}"), TextAnchor.MiddleLeft, TextDim, GameFont.Tiny);
 
         var moveMult = typeCfg.MovementCostMultiplier > 0.001 ? 1.0 / typeCfg.MovementCostMultiplier : 1.0;
         var moveLabel = FormatSpeedX(moveMult);
@@ -244,7 +244,9 @@ public sealed class Dialog_BuildRoad : Window
         DrawText(moveCellRect, moveLabel, TextAnchor.MiddleCenter, TextColor, GameFont.Small);
         TooltipHandler.TipRegion(
             moveCellRect,
-            $"Скорость передвижения каравана по дороге: {moveLabel} (множитель пути: ×{typeCfg.MovementCostMultiplier:0.##})");
+            RoadLocale.Text(
+                $"Caravan travel speed on road: {moveLabel} (path cost multiplier: ×{typeCfg.MovementCostMultiplier:0.##})",
+                $"Скорость передвижения каравана по дороге: {moveLabel} (множитель пути: ×{typeCfg.MovementCostMultiplier:0.##})"));
 
         var buildMult = typeCfg.BuildSlowdown > 0.001 ? 1.0 / typeCfg.BuildSlowdown : 1.0;
         var buildLabel = FormatSpeedX(buildMult);
@@ -252,14 +254,16 @@ public sealed class Dialog_BuildRoad : Window
         DrawText(buildCellRect, buildLabel, TextAnchor.MiddleCenter, TextDim, GameFont.Small);
         TooltipHandler.TipRegion(
             buildCellRect,
-            $"Скорость передвижения во время строительства: {buildLabel} (замедление: ×{typeCfg.BuildSlowdown:0.##})");
+            RoadLocale.Text(
+                $"Caravan travel speed while building: {buildLabel} (slowdown: ×{typeCfg.BuildSlowdown:0.##})",
+                $"Скорость передвижения во время строительства: {buildLabel} (замедление: ×{typeCfg.BuildSlowdown:0.##})"));
 
         var priceCellRect = cols.Price with { y = rowRect.y, height = rowRect.height };
         var coinRect = new Rect(priceCellRect.x, rowRect.y + Mathf.Round((rowRect.height - 16f) * 0.5f), 16f, 16f);
         Widgets.ThingIcon(coinRect, ThingDefOf.Silver);
         DrawText(
             new Rect(coinRect.xMax + 5f, rowRect.y, priceCellRect.width - 21f, rowRect.height),
-            $"{typeCfg.CostPerCell} / кл.",
+            RoadLocale.Text($"{typeCfg.CostPerCell} / tile", $"{typeCfg.CostPerCell} / кл."),
             TextAnchor.MiddleLeft,
             canStartPlan ? TextColor : TextDim,
             GameFont.Small);
@@ -267,7 +271,9 @@ public sealed class Dialog_BuildRoad : Window
         {
             TooltipHandler.TipRegion(
                 priceCellRect,
-                $"Цена за клетку: {typeCfg.CostPerCell} серебра. Минимум {RuGrammar.Cells(typeCfg.MinLength)} ({minCost} серебра).");
+                RoadLocale.Text(
+                    $"Cost per tile: {typeCfg.CostPerCell} silver. Minimum {RoadLocale.TilesEn(typeCfg.MinLength)} ({minCost} silver).",
+                    $"Цена за клетку: {typeCfg.CostPerCell} серебра. Минимум {RuGrammar.Cells(typeCfg.MinLength)} ({minCost} серебра)."));
         }
 
         const float btnSize = 32f;
@@ -285,7 +291,9 @@ public sealed class Dialog_BuildRoad : Window
                     badge: null,
                     primary: false,
                     enabled: canSingleCell,
-                    tooltip: $"Построить 1 клетку на текущей позиции ({typeCfg.CostPerCell} серебра)"))
+                    tooltip: RoadLocale.Text(
+                        $"Build 1 tile at current position ({typeCfg.CostPerCell} silver)",
+                        $"Построить 1 клетку на текущей позиции ({typeCfg.CostPerCell} серебра)")))
             {
                 Close();
                 GameComponent_RoadsOfTheGods.Instance?.BuildSingleDirtCell(_caravan, typeCfg.DefName);
@@ -294,8 +302,12 @@ public sealed class Dialog_BuildRoad : Window
         }
 
         var routeTip = canStartPlan
-            ? $"Поставить метку маршрута на карте (мин. {RuGrammar.Cells(typeCfg.MinLength)})"
-            : $"Недостаточно серебра для минимального участка ({minCost} серебра)";
+            ? RoadLocale.Text(
+                $"Place route marker on map (min. {RoadLocale.TilesEn(typeCfg.MinLength)})",
+                $"Поставить метку маршрута на карте (мин. {RuGrammar.Cells(typeCfg.MinLength)})")
+            : RoadLocale.Text(
+                $"Not enough silver for minimum stretch ({minCost} silver)",
+                $"Недостаточно серебра для минимального участка ({minCost} серебра)");
 
         if (DrawFlatIconButton(
                 routeRect,
@@ -324,12 +336,12 @@ public sealed class Dialog_BuildRoad : Window
 
         DrawText(
             rect,
-            "Снос дороги",
+            RoadLocale.Text("Demolish road", "Снос дороги"),
             TextAnchor.MiddleCenter,
             hover ? Color.white : new Color(1f, 0.85f, 0.85f, 0.95f),
             GameFont.Small);
 
-        TooltipHandler.TipRegion(rect, "Выбрать существующую дорогу на карте для сноса.");
+        TooltipHandler.TipRegion(rect, RoadLocale.Text("Select an existing road on the map to demolish.", "Выбрать существующую дорогу на карте для сноса."));
         if (Widgets.ButtonInvisible(rect, doMouseoverSound: true))
         {
             Close();

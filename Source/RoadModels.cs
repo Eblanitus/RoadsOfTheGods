@@ -1,3 +1,4 @@
+using RimWorld;
 using Verse;
 
 namespace RoadsOfTheGods;
@@ -5,7 +6,14 @@ namespace RoadsOfTheGods;
 public sealed class RoadTypeConfig
 {
     public string DefName { get; set; } = string.Empty;
-    public string Label { get; set; } = string.Empty;
+
+    private string _label = string.Empty;
+    public string Label
+    {
+        get => RoadLocale.RoadTypeLabel(DefName, _label);
+        set => _label = value;
+    }
+
     public string Category { get; set; } = string.Empty;
     public int CostPerCell { get; set; }
     public int MinLength { get; set; }
@@ -63,6 +71,30 @@ public sealed class RoadEdge : IExposable
     }
 }
 
+public sealed class RoadGeoContext
+{
+    public List<string> Biomes { get; set; } = new();
+    public bool HasMountains { get; set; }
+    public bool HasHills { get; set; }
+    public bool HasRivers { get; set; }
+    public bool HasCoast { get; set; }
+    public float? AvgTemperature { get; set; }
+    public string? StartSettlement { get; set; }
+    public string? EndSettlement { get; set; }
+    public string? NearbyFaction { get; set; }
+    public List<string> PackAnimals { get; set; } = new();
+    public List<string> Vehicles { get; set; } = new();
+    public string? BestArtistName { get; set; }
+    public int BestArtistLevel { get; set; }
+    public Season BuiltSeason { get; set; } = Season.Undefined;
+}
+
+public readonly record struct RoadGeneratedText(
+    string Title,
+    string History,
+    string? AuthorOverride = null,
+    string? EraOverride = null);
+
 public sealed class RoadObject : IExposable
 {
     public long Id;
@@ -78,6 +110,16 @@ public sealed class RoadObject : IExposable
     public int SingleTile = -1;
     public bool SingleTileBroken;
     public List<RoadEdge> Edges = new();
+
+    // Optional persisted build metadata for lossless language/generator regeneration
+    public List<string> Colonists = new();
+    public List<string> PackAnimals = new();
+    public List<string> Vehicles = new();
+    public string BestArtistName = string.Empty;
+    public int BestArtistLevel;
+    public int BuiltSeason = (int)Season.Undefined;
+    public string VanillaArtTitle = string.Empty;
+    public string VanillaArtDescription = string.Empty;
 
     public int IntactCount => Edges.Count > 0
         ? Edges.Count(e => !e.Broken)
@@ -102,7 +144,20 @@ public sealed class RoadObject : IExposable
         Scribe_Values.Look(ref SingleTile, "singleTile", -1);
         Scribe_Values.Look(ref SingleTileBroken, "singleTileBroken", false);
         Scribe_Collections.Look(ref Edges, "edges", LookMode.Deep);
+
+        Scribe_Collections.Look(ref Colonists, "colonists", LookMode.Value);
+        Scribe_Collections.Look(ref PackAnimals, "packAnimals", LookMode.Value);
+        Scribe_Collections.Look(ref Vehicles, "vehicles", LookMode.Value);
+        Scribe_Values.Look(ref BestArtistName, "bestArtistName", string.Empty);
+        Scribe_Values.Look(ref BestArtistLevel, "bestArtistLevel", 0);
+        Scribe_Values.Look(ref BuiltSeason, "builtSeason", (int)Season.Undefined);
+        Scribe_Values.Look(ref VanillaArtTitle, "vanillaArtTitle", string.Empty);
+        Scribe_Values.Look(ref VanillaArtDescription, "vanillaArtDescription", string.Empty);
+
         Edges ??= new List<RoadEdge>();
+        Colonists ??= new List<string>();
+        PackAnimals ??= new List<string>();
+        Vehicles ??= new List<string>();
     }
 }
 
